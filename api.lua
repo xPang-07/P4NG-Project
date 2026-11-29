@@ -2,7 +2,7 @@
   P4NG api.lua — ตัวรายงานสถานะของ P4NG Launcher (รันในเกมผ่าน executor)
 
   ทำอะไร
-    • POST /               heartbeat ทุก 15 วิ (บอก launcher ว่าเข้าเกมแล้ว / ยังอยู่) + retry
+    • POST /               heartbeat ทุก 15 วิ (บอก launcher ว่าเข้าเกมแล้ว / ยังอยู่ / กำลังยืนยัน captcha) + retry
     • POST /api/disconnect  เมื่อโดนเตะ/หลุด/ขึ้นหน้า error (จับ 3 ทาง + กรอง false positive)
     • POST /api/desc        ข้อความสถานะสั้น ๆ (ถ้าตั้ง getgenv().P4NG_DESC)
     • GET  /api/script      ดึง Auto-Exec script จาก launcher มารัน (ถ้าเปิดไว้)
@@ -262,12 +262,35 @@ task.spawn(function()
     end
 end)
 
+-- ── captcha "verify you are not a bot" → ส่ง captcha=true ไปกับ heartbeat (launcher จะพักการเข้าเกมซ้ำ) ──
+-- shortcut: จับจากข้อความที่มองเห็นบนหน้าจอ ยังไม่ได้ทดสอบกับ captcha ของ Roblox จริง; ถ้าไม่ติด ให้ปรับคำ/ที่ค้นหาตาม GUI จริง
+local CAPTCHA_WORDS = { "not a bot", "captcha", "ไม่ใช่บอท" }
+local function captchaOn()
+    local ok, found = pcall(function()
+        for _, root in ipairs({ game:GetService("CoreGui"), player:FindFirstChildOfClass("PlayerGui") }) do
+            if root then
+                for _, d in ipairs(root:GetDescendants()) do
+                    if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible and d.Text ~= "" then
+                        local t = d.Text:lower()
+                        for _, w in ipairs(CAPTCHA_WORDS) do
+                            if t:find(w, 1, true) then return true end
+                        end
+                    end
+                end
+            end
+        end
+        return false
+    end)
+    return ok and found == true
+end
+
 -- ── heartbeat (retry ในแต่ละรอบ; post() จะหาพอร์ตใหม่เองถ้าพลาด) ──
 task.spawn(function()
     task.wait(math.random() * 3)              -- กระจายจังหวะ ไม่ให้หลายบัญชียิงพร้อมกัน
     while not dropped and not pending do
+        local extra = { captcha = captchaOn() }
         for i = 1, BEAT_RETRIES do
-            if post("/") then break end
+            if post("/", extra) then break end
             if i < BEAT_RETRIES then task.wait(BEAT_RETRY_WAIT) end
         end
         task.wait(BEAT_INTERVAL + math.random())
