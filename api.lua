@@ -20,10 +20,10 @@
 if getgenv and getgenv().__P4NG_API then return end
 
 local PORTS         = { 3030, 3031, 3032 }
-local BEAT_INTERVAL = 15      -- วิ (launcher ถือว่าเงียบถ้าเกิน ~30 วิ)
-local HTTP_TIMEOUT  = 5
-local BEAT_RETRIES  = 3       -- ลองซ้ำต่อรอบ heartbeat
-local BEAT_RETRY_WAIT = 0.5
+local BEAT_INTERVAL = 10      -- วิ (launcher ถือว่าเงียบถ้าเกิน 75 วิ)
+local HTTP_TIMEOUT  = 3
+local BEAT_RETRIES  = 5       -- ลองซ้ำต่อรอบ heartbeat
+local BEAT_RETRY_WAIT = 0.25
 local POLL_INTERVAL = 3       -- เช็ก GetErrorCode สำรอง (วิ)
 local TOKEN = getgenv and getgenv().P4NG_TOKEN
 if type(TOKEN) ~= "string" or #TOKEN < 32 then
