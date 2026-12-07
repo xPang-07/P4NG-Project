@@ -2,17 +2,16 @@
   P4NG api.lua — ตัวรายงานสถานะของ P4NG Launcher (รันในเกมผ่าน executor)
 
   ทำอะไร
-    • POST /               heartbeat ทุก 15 วิ (บอก launcher ว่าเข้าเกมแล้ว / ยังอยู่ / กำลังยืนยัน captcha) + retry
-    • POST /api/disconnect  เมื่อโดนเตะ/หลุด/ขึ้นหน้า error (จับ 3 ทาง + กรอง false positive)
-    • POST /api/desc        ข้อความสถานะสั้น ๆ (ถ้าตั้ง getgenv().P4NG_DESC)
-    • GET  /api/script      ดึง Auto-Exec script จาก launcher มารัน (ถ้าเปิดไว้)
+    • WebSocket heartbeat ส่งสถานะเกมและ captcha ไปยัง launcher
+    • WebSocket disconnect/desc รายงานหลุดและข้อความสถานะ
+    • WebSocket script ขอ Auto-Exec script จาก launcher มารัน (ถ้าเปิดไว้)
 
   ตัวเลือก (ตั้งก่อนรันไฟล์นี้ ผ่าน getgenv())
     P4NG_LOWGFX = false   ปิดโหมดลดภาระเครื่อง (ค่าเริ่มต้นเปิด: กราฟิกต่ำสุด + ปิดเสียง)
     P4NG_FPS    = 15      จำกัด FPS (ต้องมี setfpscap) — ไม่ตั้ง = ไม่ยุ่ง
     P4NG_TOKEN  = "…"     วาง token ที่คัดลอกจาก ตั้งค่า → เชื่อมต่อ api.lua
 
-  ต้องการ executor ที่มี: request / http_request / syn.request  และ loadstring
+  ต้องการ executor ที่มี WebSocket และ loadstring
   คุยกับ 127.0.0.1 เท่านั้น (พอร์ต 3030–3032 ตาม core/heartbeat.py) — ไม่ส่งข้อมูลออกเน็ต
   วางไฟล์นี้ในโฟลเดอร์ autoexec ของ executor ตัวเดียวใช้ได้ทุกบัญชี
 ]]
@@ -20,14 +19,22 @@
 if getgenv and getgenv().__P4NG_API then return end
 
 local PORTS         = { 3030, 3031, 3032 }
-local BEAT_INTERVAL = 10      -- วิ (launcher ถือว่าเงียบถ้าเกิน 75 วิ)
-local HTTP_TIMEOUT  = 3
+local BEAT_INTERVAL = 10      -- วินาทีระหว่าง heartbeat
 local BEAT_RETRIES  = 5       -- ลองซ้ำต่อรอบ heartbeat
 local BEAT_RETRY_WAIT = 0.25
 local POLL_INTERVAL = 3       -- เช็ก GetErrorCode สำรอง (วิ)
+local WS_TIMEOUT = 5
 local TOKEN = getgenv and getgenv().P4NG_TOKEN
 if type(TOKEN) ~= "string" or #TOKEN < 32 then
     warn('[P4NG] ตั้ง getgenv().P4NG_TOKEN ใน api.lua ก่อนใช้งาน')
+    return
+end
+
+local WSConnect = (syn and syn.websocket and syn.websocket.connect)
+    or (Krnl and Krnl.WebSocket and Krnl.WebSocket.connect)
+    or (WebSocket and WebSocket.connect)
+if not WSConnect then
+    warn("[P4NG] executor นี้ไม่มี WebSocket API ที่รองรับ — api.lua ทำงานไม่ได้")
     return
 end
 if getgenv then getgenv().__P4NG_API = true end
@@ -51,42 +58,18 @@ local Players     = game:GetService("Players")
 local GuiService  = game:GetService("GuiService")
 local HttpService = game:GetService("HttpService")
 
-local http = (syn and syn.request) or (http and http.request) or http_request or request
-    or (fluxus and fluxus.request)
-if not http then
-    warn("[P4NG] executor นี้ไม่มี request/http_request — api.lua ทำงานไม่ได้")
-    return
-end
-
 local player = Players.LocalPlayer
 while not player do task.wait(0.2); player = Players.LocalPlayer end
 
-local base -- http://127.0.0.1:PORT
-
-local function call(method, path, body)
-    local ok, res = pcall(http, {
-        Url = base .. path,
-        Method = method,
-        Headers = { ["Content-Type"] = "application/json", ["Authorization"] = "Bearer " .. TOKEN },
-        Body = body and HttpService:JSONEncode(body) or nil,
-        Timeout = HTTP_TIMEOUT,
-    })
-    if not ok or type(res) ~= "table" then return nil end
-    local code = res.StatusCode or res.status_code
-    if code and code ~= 200 then return nil end
-    local okj, data = pcall(HttpService.JSONDecode, HttpService, res.Body or "")
-    return okj and data or nil
-end
-
-local function findPort()
-    for _, p in ipairs(PORTS) do
-        base = "http://127.0.0.1:" .. p
-        local r = call("GET", "/")
-        if r and r.service == "P4NG" then return true end
-    end
-    base = nil
-    return false
-end
+local dropped = false
+local pending = false
+local dropCode = nil
+local socket, ready
+local requestId = 0
+local pendingDrop, scriptRequestId, scriptResponse
+local descRequestId, descData
+local authWarned = false
+local lastDropSend, lastDescSend = 0, 0
 
 local function identity()
     return {
@@ -98,15 +81,110 @@ local function identity()
     }
 end
 
-local function post(path, extra)
-    if not base and not findPort() then return end
-    local body = identity()
-    for k, v in pairs(extra or {}) do body[k] = v end
-    local r = call("POST", path, body)
-    if not r then            -- launcher อาจเปลี่ยนพอร์ต/เพิ่งเปิดใหม่ → หาใหม่รอบหน้า
-        base = nil
+local function nextRequestId()
+    requestId = requestId + 1
+    return requestId
+end
+
+local function closeSocket(ws)
+    if socket == ws then
+        socket, ready = nil, false
     end
-    return r
+    pcall(function() ws:Close() end)
+end
+
+local function sendRaw(ws, message)
+    local ok = pcall(function() ws:Send(HttpService:JSONEncode(message)) end)
+    return ok
+end
+
+local function sendMessage(kind, data, id)
+    if not ready or not socket then return nil end
+    id = id or nextRequestId()
+    requestId = math.max(requestId, id)
+    local message = { id = id, type = kind }
+    if kind == "script" then
+        message.uid = data.uid
+    elseif data then
+        message.data = data
+    end
+    local active = socket
+    if not sendRaw(active, message) then
+        closeSocket(active)
+        return nil
+    end
+    return id
+end
+
+local function connectPort(port)
+    local ok, ws = pcall(WSConnect, "ws://127.0.0.1:" .. port .. "/p4ng")
+    if not ok or not ws then return false end
+    socket, ready = ws, false
+    local setup = pcall(function()
+        ws.OnMessage:Connect(function(raw)
+            local decoded, message = pcall(HttpService.JSONDecode, HttpService, raw)
+            if not decoded or type(message) ~= "table" or socket ~= ws then return end
+            if message.type == "ready" and message.service == "P4NG" then
+                ready = true
+            elseif message.type == "ack" and pendingDrop and message.id == pendingDrop.id then
+                dropped, pending, pendingDrop = true, false, nil
+            elseif message.type == "ack" and descRequestId and message.id == descRequestId then
+                descRequestId, descData = nil, nil
+            elseif message.type == "script" and message.id == scriptRequestId then
+                scriptResponse = message
+            elseif message.type == "error" and message.error == "unauthorized" and not authWarned then
+                authWarned = true
+                warn("[P4NG] token ไม่ถูกต้อง — คัดลอก token ใหม่จาก Launcher")
+            end
+        end)
+        ws.OnClose:Connect(function()
+            if socket == ws then socket, ready = nil, false end
+        end)
+    end)
+    if not setup or not sendRaw(ws, { type = "auth", token = TOKEN }) then
+        closeSocket(ws)
+        return false
+    end
+    local deadline = os.clock() + WS_TIMEOUT
+    while socket == ws and not ready and os.clock() < deadline do task.wait(0.1) end
+    if socket == ws and ready then return true end
+    closeSocket(ws)
+    return false
+end
+
+task.spawn(function()
+    while not dropped do
+        if not ready then
+            local connected = false
+            for _, port in ipairs(PORTS) do
+                if connectPort(port) then
+                    connected = true
+                    break
+                end
+            end
+            if not connected then task.wait(3) end
+        else
+            if pendingDrop and os.clock() - lastDropSend >= 1 then
+                if sendMessage("disconnect", pendingDrop.data, pendingDrop.id) then
+                    lastDropSend = os.clock()
+                end
+            end
+            if descData and os.clock() - lastDescSend >= 1 then
+                descRequestId = descRequestId or nextRequestId()
+                if sendMessage("desc", descData, descRequestId) then
+                    lastDescSend = os.clock()
+                end
+            end
+            task.wait(0.1)
+        end
+    end
+    if socket then closeSocket(socket) end
+end)
+
+local function sendBeat(extra)
+    local data = identity()
+    for k, v in pairs(extra or {}) do data[k] = v end
+    return sendMessage("beat", data)
 end
 
 -- ── ลดภาระเครื่อง (เปิดเป็นค่าเริ่มต้น ปิดด้วย P4NG_LOWGFX = false) ──
@@ -124,11 +202,8 @@ pcall(function()
 end)
 
 -- ── disconnect / kick ───────────────────────────────────────────
-local dropped   = false   -- ส่งรายงานแล้ว (หยุด heartbeat)
-local pending   = false   -- กำลังรอรวบรวม reason
 local kickMsg   = nil     -- ข้อความจาก ErrorMessageChanged
 local promptMsg = nil     -- ข้อความจาก ErrorPrompt (แม่นกว่า)
-local dropCode  = nil
 
 local function getCode()
     local ok, v = pcall(function() return GuiService:GetErrorCode().Value end)
@@ -163,15 +238,10 @@ local function reportDrop(code)
     dropCode = code or dropCode
     task.spawn(function()
         task.wait(0.4)
-        local body = { reason = buildReason(), error_code = dropCode }
-        for i = 1, BEAT_RETRIES do
-            if post("/api/disconnect", body) then
-                dropped = true
-                return
-            end
-            if i < BEAT_RETRIES then task.wait(BEAT_RETRY_WAIT) end
-        end
-        pending = false
+        local data = identity()
+        data.reason = buildReason()
+        data.error_code = dropCode
+        pendingDrop = { id = nextRequestId(), data = data }
     end)
 end
 
@@ -234,15 +304,14 @@ end)
 
 -- ── auto-exec (ดึง script จาก launcher ครั้งเดียวต่อการเข้าเกม) ──
 task.spawn(function()
-    if not findPort() then
-        for _ = 1, 20 do          -- launcher อาจยังไม่พร้อม — ลองต่อ ~1 นาที
-            task.wait(3)
-            if findPort() then break end
+    scriptRequestId = nextRequestId()
+    while not dropped and not scriptResponse do
+        if ready then
+            sendMessage("script", { uid = player.UserId }, scriptRequestId)
         end
+        task.wait(1)
     end
-    if not base then return end
-
-    local r = call("GET", "/api/script?uid=" .. tostring(player.UserId))
+    local r = scriptResponse
     local src = r and r.script
     if type(src) ~= "string" or src:match("^%s*$") then return end
 
@@ -259,11 +328,14 @@ end)
 -- ── desc (ตั้งใน script ของคุณ: getgenv().P4NG_DESC = "ข้อความ") ──
 local lastDesc
 task.spawn(function()
-    while task.wait(5) do
+    while not dropped do
+        task.wait(5)
         local d = getgenv and getgenv().P4NG_DESC
         if type(d) == "string" and d ~= lastDesc then
             lastDesc = d
-            post("/api/desc", { desc = d })
+            descData = identity()
+            descData.desc = d
+            descRequestId, lastDescSend = nil, 0
         end
     end
 end)
@@ -290,13 +362,13 @@ local function captchaOn()
     return ok and found == true
 end
 
--- ── heartbeat (retry ในแต่ละรอบ; post() จะหาพอร์ตใหม่เองถ้าพลาด) ──
+-- ── heartbeat ผ่าน WebSocket ──
 task.spawn(function()
     task.wait(math.random() * 3)              -- กระจายจังหวะ ไม่ให้หลายบัญชียิงพร้อมกัน
     while not dropped do
         local extra = { captcha = captchaOn() }
         for i = 1, BEAT_RETRIES do
-            if post("/", extra) then break end
+            if sendBeat(extra) then break end
             if i < BEAT_RETRIES then task.wait(BEAT_RETRY_WAIT) end
         end
         task.wait(BEAT_INTERVAL + math.random())
