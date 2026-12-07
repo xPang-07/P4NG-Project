@@ -156,15 +156,22 @@ local function buildReason()
     return "Unknown"
 end
 
--- รอสั้น ๆ ให้ prompt โผล่มา จะได้ reason ที่ครบ แล้วส่งครั้งเดียว
+-- รอสั้น ๆ ให้ prompt โผล่มา แล้วลองส่งซ้ำจนแอปรับรายงาน
 local function reportDrop(code)
     if dropped or pending then return end
     pending = true
     dropCode = code or dropCode
     task.spawn(function()
         task.wait(0.4)
-        dropped = true
-        post("/api/disconnect", { reason = buildReason(), error_code = dropCode })
+        local body = { reason = buildReason(), error_code = dropCode }
+        for i = 1, BEAT_RETRIES do
+            if post("/api/disconnect", body) then
+                dropped = true
+                return
+            end
+            if i < BEAT_RETRIES then task.wait(BEAT_RETRY_WAIT) end
+        end
+        pending = false
     end)
 end
 
@@ -216,12 +223,11 @@ end)
 
 -- ทาง 3: poll GetErrorCode เป็นตัวสำรอง (เผื่อสองทางบนพลาด)
 task.spawn(function()
-    while not dropped and not pending do
+    while not dropped do
         task.wait(POLL_INTERVAL)
         local code = getCode()
         if isDisconnectCode(code) then
             reportDrop(code)
-            break
         end
     end
 end)
@@ -287,7 +293,7 @@ end
 -- ── heartbeat (retry ในแต่ละรอบ; post() จะหาพอร์ตใหม่เองถ้าพลาด) ──
 task.spawn(function()
     task.wait(math.random() * 3)              -- กระจายจังหวะ ไม่ให้หลายบัญชียิงพร้อมกัน
-    while not dropped and not pending do
+    while not dropped do
         local extra = { captcha = captchaOn() }
         for i = 1, BEAT_RETRIES do
             if post("/", extra) then break end
